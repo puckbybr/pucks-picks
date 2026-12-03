@@ -1,0 +1,216 @@
+name: Fetch Odds
+
+on:
+  schedule:
+    # Run every hour — script decides internally whether to fetch based on month/hour
+    - cron: '0 * * * *'
+
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch odds and save to Gist
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: |
+          node << 'EOF'
+          const https = require('https');
+
+          const ODDS_KEY   = '3b6575443e2403327658322a07460ebc';
+          const GIST_ID    = 'aa152fd88a987e42a009b7a5686690a1';
+          const GIST_TOKEN = process.env.GIST_TOKEN;
+
+          const d     = new Date();
+          const month = d.getUTCMonth() + 1;
+          const day   = d.getUTCDate();
+          const dow   = d.getUTCDay(); // 0=Sun
+          const hour  = d.getUTCHours();
+          const year  = d.getUTCFullYear();
+
+          /* ══════════════════════════════════════════════════════
+             ALLOWED FETCH HOURS — explicit whitelist per month
+             All times UTC. ET = UTC-5 (Nov-Mar), UTC-4 (Apr-Oct)
+
+             Dec-Feb:  11AM ET (16 UTC) + 4PM ET (21 UTC) = 2 runs/day
+             Mar-Jun:  11AM ET (16 UTC) + 4PM ET (21 UTC) = 2 runs/day
+             Jul-Aug:  11AM (16) + 2PM (19) + 4PM (21) + 7PM (00+1) = 4 runs/day
+             Sep:      11AM (16) + 4PM (21) + 6PM (23) = 3 runs/day
+             Oct:      11AM (16) + 4PM (21) = 2 runs/day
+             Nov:      11AM ET only (16 UTC) = 1 run/day
+          ══════════════════════════════════════════════════════ */
+
+          const ALLOWED_HOURS = {
+            1:  [16, 21],      // Jan: 11AM + 4PM ET
+            2:  [16, 21],      // Feb: 11AM + 4PM ET
+            3:  [16, 21],      // Mar: 11AM + 4PM ET
+            4:  [16, 21],      // Apr: 11AM + 4PM ET
+            5:  [16, 21],      // May: 11AM + 4PM ET
+            6:  [16, 21],      // Jun: 11AM + 4PM ET
+            7:  [16, 19, 21],  // Jul: 11AM + 2PM + 4PM ET
+            8:  [16, 19, 21],  // Aug: 11AM + 2PM + 4PM ET
+            9:  [16, 21, 23],  // Sep: 11AM + 4PM + 6PM ET
+            10: [16, 21],      // Oct: 11AM + 4PM ET
+            11: [16],          // Nov: 11AM ET only (conservation)
+            12: [16, 21],      // Dec: 11AM + 4PM ET
+          };
+
+          const allowed = ALLOWED_HOURS[month] || [16];
+          if (!allowed.includes(hour)) {
+            console.log(`Skipping — hour ${hour} UTC not in allowed hours for month ${month}: [${allowed.join(', ')}]`);
+            process.exit(0);
+          }
+
+          console.log(`Fetch time: ${d.toUTCString()} | month=${month} hour=${hour} dow=${dow}`);
+
+          const sports = [];
+
+          /* ── Sport selection by month ── */
+
+          /* NHL Sep-Jun */
+          if (month >= 9 || month <= 6)
+            sports.push('icehockey_nhl');
+
+          /* MLB Apr-Sep */
+          if (month >= 4 && month <= 9)
+            sports.push('baseball_mlb');
+
+          /* MLB Postseason Oct only */
+          if (month === 10)
+            sports.push('baseball_mlb_postseason');
+
+          /* NBA: late Oct through Jun */
+          if ((month === 10 && day >= 21) || month >= 11 || month <= 6)
+            sports.push('basketball_nba');
+
+          /* NFL: Sep-Feb, game days only (Thu/Fri/Sat/Sun/Mon) */
+          if ((month >= 9 || month <= 2) && [0, 1, 4, 5, 6].includes(dow))
+            sports.push('americanfootball_nfl');
+
+          /* NCAAFB: Sep-Jan, Thu/Fri/Sat only */
+          if ((month >= 9 || month === 1) && [4, 5, 6].includes(dow))
+            sports.push('americanfootball_ncaaf');
+
+          /* NCAAB: Dec-Apr */
+          if (month >= 12 || month <= 4)
+            sports.push('basketball_ncaab');
+
+          /* NCAA Baseball: Feb-Jun */
+          if (month >= 2 && month <= 6)
+            sports.push('baseball_ncaa');
+
+          /* PGA Tour: Jan-Aug, Tue+Wed only */
+          if (month >= 1 && month <= 8 && [2, 3].includes(dow))
+            sports.push('golf_pga_tour');
+
+          if (!sports.length) {
+            console.log('No active sports — skipping');
+            process.exit(0);
+          }
+
+          console.log('Sports:', sports.join(', '));
+          console.log('Credits this run:', sports.length);
+
+          function patchGist(content) {
+            return new Promise((res, rej) => {
+              const body = JSON.stringify({ files: { 'odds.json': { content } } });
+              const req = https.request({
+                hostname: 'api.github.com',
+                path: `/gists/${GIST_ID}`,
+                method: 'PATCH',
+                headers: {
+                  'Authorization': `token ${GIST_TOKEN}`,
+                  'Content-Type': 'application/json',
+                  'User-Agent': 'pucks-picks-bot',
+                  'Content-Length': Buffer.byteLength(body)
+                }
+              }, r => {
+                let d = '';
+                r.on('data', c => d += c);
+                r.on('end', () => res(r.statusCode));
+              });
+              req.on('error', rej);
+              req.write(body);
+              req.end();
+            });
+          }
+
+          /* ══════════════════════════════════════════════════════
+             HARD CREDIT CEILING — stop at 480, never exceed 500
+          ══════════════════════════════════════════════════════ */
+          const MONTHLY_LIMIT = 500;
+          const HARD_CEILING  = 480;
+
+          function getWithHeaders(url) {
+            return new Promise((res, rej) => {
+              https.get(url, { headers: { 'Accept': 'application/json' } }, r => {
+                let body = '';
+                r.on('data', c => body += c);
+                r.on('end', () => {
+                  try {
+                    const remaining = parseInt(r.headers['x-requests-remaining'] || '-1', 10);
+                    const used      = parseInt(r.headers['x-requests-used']      || '-1', 10);
+                    res({ data: JSON.parse(body), remaining, used });
+                  } catch(e) { rej(new Error('JSON parse error: ' + body.slice(0, 100))); }
+                });
+              }).on('error', rej);
+            });
+          }
+
+          async function main() {
+            const allGames = [];
+            const markets = 'h2h,spreads,totals';
+            let creditsUsedSoFar = -1;
+
+            for (const sport of sports) {
+              if (creditsUsedSoFar >= HARD_CEILING) {
+                console.log(`HARD CEILING HIT (${creditsUsedSoFar}/${MONTHLY_LIMIT}) — stopping`);
+                break;
+              }
+
+              try {
+                const url = `https://api.the-odds-api.com/v4/sports/${sport}/odds/?apiKey=${ODDS_KEY}&regions=us&markets=${markets}&oddsFormat=american&bookmakers=draftkings,fanduel,betmgm,caesars,betrivers,pointsbet,pinnacle`;
+                const { data, remaining, used } = await getWithHeaders(url);
+
+                if (used >= 0) creditsUsedSoFar = used;
+                console.log(`${sport}: ${Array.isArray(data) ? data.length : '?'} games | used: ${used} | remaining: ${remaining}`);
+
+                if (used >= HARD_CEILING) {
+                  console.log(`HARD CEILING REACHED (${used}/${MONTHLY_LIMIT}) — no more fetches this month`);
+                  if (Array.isArray(data)) data.forEach(g => { g._sport = sport; allGames.push(g); });
+                  break;
+                }
+
+                if (Array.isArray(data)) {
+                  data.forEach(g => { g._sport = sport; allGames.push(g); });
+                }
+              } catch(e) {
+                console.error(`${sport} failed:`, e.message);
+              }
+            }
+
+            if (!allGames.length) {
+              console.log('No games fetched — skipping Gist update');
+              return;
+            }
+
+            const payload = JSON.stringify({
+              updated: new Date().toISOString(),
+              sports,
+              games: allGames
+            });
+
+            console.log(`Total games: ${allGames.length} | Payload: ${(payload.length / 1024).toFixed(1)}KB`);
+
+            const status = await patchGist(payload);
+            console.log(`Gist update status: ${status}`);
+            if (status !== 200) {
+              console.error('Gist update failed');
+              process.exit(1);
+            }
+            console.log('Done!');
+          }
+
+          main().catch(e => { console.error(e); process.exit(1); });
+          EOF
